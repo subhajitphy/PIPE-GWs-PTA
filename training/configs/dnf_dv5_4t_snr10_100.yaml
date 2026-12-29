@@ -1,0 +1,13 @@
+# DNF, DV5 (fixed distances, zero phases), 4 targets, noise SNR log-uniform in [10, 100] -- Sec. 8, Figs. 8-9
+flow: dnf
+data: data/DV5.npz
+targets: [log10_n, e0, log10_M, log10_A]
+phase_targets: [log10_n, e0, log10_M]
+phase_ckpt: checkpoints/PV2.pt
+ctx_dim: 64
+snr: [10, 100]
+snr_sampling: log_uniform
+batch_size: 128
+lr: 1.0e-4
+patience: 15
+lr_patience: 4

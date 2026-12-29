@@ -1,0 +1,6 @@
+# Phase-network PV2 training data (Figs. 4, 10): fixed distances, zero initial phases
+phases: zero
+distances: fixed
+n: 700000
+seed: 42
+out: data/DVP2.npz

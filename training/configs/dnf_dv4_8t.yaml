@@ -1,0 +1,14 @@
+# DNF, DV4 (fixed distances, zero phases), 8 source parameters (mass ratio q marginalised) -- Figs. 6-7, Sec. 7.4
+flow: dnf
+data: data/DV4.npz
+targets: [cos_gwtheta, gwphi, psi, cos_inc, log10_n, e0, log10_M, log10_A]
+phase_targets: [log10_n, e0, log10_M]
+phase_ckpt: checkpoints/PV2.pt
+ctx_dim: 128
+snr: [20, 30]
+batch_size: 128
+lr: 1.0e-4
+patience: 15
+lr_patience: 4
+overrides:
+  pred: {patience: 30, lr_patience: 8}   # the predicted-phase model was trained with longer patience

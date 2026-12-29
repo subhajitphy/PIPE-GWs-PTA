@@ -1,0 +1,6 @@
+# Phase-network PV1 training data (Fig. 10): sampled distances, random initial phases
+phases: free
+distances: sampled
+n: 700000
+seed: 42
+out: data/DV1.npz

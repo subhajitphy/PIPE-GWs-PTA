@@ -1,0 +1,12 @@
+# DNF, DV3 (sampled pulsar distances, random initial phases), 4 targets, phase network PV1 -- Fig. 11, Sec. 9
+flow: dnf
+data: data/DV3.npz
+targets: [log10_n, e0, log10_M, log10_A]
+phase_targets: [log10_n, e0, log10_M]
+phase_ckpt: checkpoints/PV1.pt
+ctx_dim: 64
+snr: [20, 30]
+batch_size: 128
+lr: 1.0e-4
+patience: 15
+lr_patience: 4

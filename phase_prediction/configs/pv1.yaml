@@ -1,0 +1,9 @@
+# PV1: phase network for sampled distances and random initial phases (relative phase phi(t) - phi(0),
+# plus a detached von Mises concentration head); trained on DV1 -- Fig. 10, Sec. 9
+data: data/DV1.npz
+phase_rel: 1
+kappa_head: 1
+fresh_noise: 1
+fullres: 1
+l_inc: 0
+epochs: 300

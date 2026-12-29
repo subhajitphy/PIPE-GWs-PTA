@@ -1,0 +1,8 @@
+# PV2: phase network for the fixed setup (absolute Earth-term phase phi(t)); trained on DVP2 -- Figs. 4, 10
+data: data/DVP2.npz
+phase_rel: 0
+kappa_head: 0
+fresh_noise: 1
+fullres: 1
+l_inc: 0
+epochs: 300

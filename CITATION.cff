@@ -7,5 +7,13 @@ authors:
     given-names: Subhajit
   - family-names: Chua
     given-names: Alvin J. K.
-version: 1.0.0
-date-released: 2026-09-25
+version: 2.0.0
+license: MIT
+repository-code: "https://github.com/subhajitphy/PIPE-GWs-PTA"
+identifiers:
+  - type: url
+    value: "https://arxiv.org/abs/2607.03904"
+    description: "arXiv preprint"
+  - type: doi
+    value: "10.5281/zenodo.22972337"
+    description: "Datasets, trained models and validation sets (Zenodo)"

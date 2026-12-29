@@ -1,9 +1,20 @@
 #!/usr/bin/env python
 # coding: utf-8
 """
-phase_pred.py
+phase_predictor.py  --  inference utilities for the realisation-mode phase + SNR network (PV2 / PV1).
 
-Inference utilities for realisation-mode phase + SNR model.
+Notes
+1. Full-rate checkpoints (FULLRES=1) carry extra `skip.*` / `fuse_norm.*` layers and predict cos/sin at every
+   time step (tokens repeated DS_STRIDE times plus a full-rate skip); detected from ckpt["FULLRES"] or the keys.
+2. Checkpoints that name the low-rate head `head_lowrate.*` are remapped to `phase_head_lowrate.*`, so they load
+   with strict=True.
+3. PhaseProvider returns the unwrapped phase phi(t) by default (unwrap=True). The encoder averages the phase over
+   each patch before the phase encoding, and the mean of a wrapped phase is wrong whenever a patch crosses +-pi;
+   the phase encoding wraps internally, so only the pooling is affected.
+4. Relative-phase checkpoints with a concentration head (PHASE_REL=1, KAPPA_HEAD=1; PV1): the optional
+   `kappa_head.*` is detected from the keys, and the provider stores the per-realisation log10 kappa in
+   `last_log10_kappa` (diagnostic only, not passed to the flow). With bundle.phase_rel the output is
+   phi(t) - phi(0), so comparisons with the true phase must use phase_B - phase_B[:, :1].
 
 Input:
     x : (P,L) or (B,P,L), unstandardized PTA realisation
@@ -125,8 +136,13 @@ class PhaseTransformerRealisationFast(nn.Module):
         d_ff: int = 512,
         p_drop: float = 0.1,
         ds_stride: int = 4,
+        fullres: bool = False,
+        has_snr: bool = True,
+        has_kappa: bool = False,
+        log10_kappa_range=(-1.0, 3.5),
     ):
         super().__init__()
+        self.fullres = bool(fullres)  # full-rate head
 
         assert L % ds_stride == 0
 
@@ -167,20 +183,34 @@ class PhaseTransformerRealisationFast(nn.Module):
 
         self.upsampler = nn.Upsample(size=L, mode="linear", align_corners=False)
 
+        if self.fullres:  # same layers as phase_prediction/phase_trainer.py
+            self.skip = nn.Sequential(
+                nn.Conv1d(d_model, d_model, 5, padding=2), nn.GELU(),
+                nn.Conv1d(d_model, d_model, 5, padding=2), nn.GELU(),
+            )
+            self.fuse_norm = nn.LayerNorm(d_model)
+
+        # phase-only checkpoints have no snr_head, so it is optional
         self.snr_head = nn.Sequential(
             nn.Linear(d_model, d_model),
             nn.SiLU(),
             nn.Linear(d_model, 1),
-        )
+        ) if has_snr else None
 
-    def forward(self, x: torch.Tensor):
+        # optional reliability head (von Mises concentration per realisation)
+        self.has_kappa = bool(has_kappa)
+        self.log10_kappa_range = tuple(float(v) for v in log10_kappa_range)
+        if self.has_kappa:
+            self.kappa_head = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, 1))
+
+    def forward(self, x: torch.Tensor, return_kappa: bool = False):
         if x.dim() == 4:
             x = x.squeeze(-1)
 
         x = x.permute(0, 2, 1).contiguous()  # (B,L,P)
 
-        z = self.in_proj(x)
-        z = z.transpose(1, 2)
+        z0 = self.in_proj(x)
+        z = z0.transpose(1, 2)
         z = self.ds_conv(z)
         z = z.transpose(1, 2)
 
@@ -188,12 +218,26 @@ class PhaseTransformerRealisationFast(nn.Module):
         z = self.pe(z)
         z = self.encoder(z)
 
-        y_low = self.phase_head_lowrate(z)
-        y_phase = self.upsampler(y_low.transpose(1, 2)).transpose(1, 2)
+        if self.fullres:  # cos/sin at every step, as in training
+            h = z.repeat_interleave(self.S, dim=1) + self.skip(z0.transpose(1, 2)).transpose(1, 2)
+            y_phase = self.phase_head_lowrate(self.fuse_norm(h))
+        else:
+            y_low = self.phase_head_lowrate(z)
+            y_phase = self.upsampler(y_low.transpose(1, 2)).transpose(1, 2)
 
         z_pool = z.mean(dim=1)
-        snr_log10_pred = self.snr_head(z_pool).squeeze(-1)
+        if self.snr_head is not None:
+            snr_log10_pred = self.snr_head(z_pool).squeeze(-1)
+        else:  # phase-only checkpoint
+            snr_log10_pred = torch.full((z.size(0),), float("nan"), device=z.device, dtype=z.dtype)
 
+        if return_kappa:  # log10 kappa, soft-bounded exactly as in training (NaN if no kappa head)
+            if self.has_kappa:
+                lo, hi = self.log10_kappa_range
+                log10_kappa = lo + (hi - lo) * torch.sigmoid(self.kappa_head(z_pool).squeeze(-1))
+            else:
+                log10_kappa = torch.full((z.size(0),), float("nan"), device=z.device, dtype=z.dtype)
+            return y_phase, snr_log10_pred, log10_kappa
         return y_phase, snr_log10_pred
 
 
@@ -209,6 +253,9 @@ class PhaseModelBundle:
     L: int
     use_fast: bool
     ds_stride: int
+    fullres: bool = False
+    phase_rel: bool = False   # output is phi(t) - phi(0)
+    has_kappa: bool = False
 
     def to(self, device: torch.device):
         self.model.to(device)
@@ -217,12 +264,23 @@ class PhaseModelBundle:
         return self
 
 
+def _remap_legacy_keys(sd):
+    """old checkpoints name the low-rate phase head `head_lowrate`."""
+    return {("phase_head_lowrate." + k[len("head_lowrate."):] if k.startswith("head_lowrate.") else k): v
+            for k, v in sd.items()}
+
+
 def _build_model_from_ckpt(ckpt):
     P = int(ckpt["P"])
     L = int(ckpt["L"])
 
     use_fast = bool(ckpt.get("USE_FAST", True))
     ds_stride = int(ckpt.get("DS_STRIDE", 4))
+    sd = ckpt["model_state_dict"]
+    fullres = bool(ckpt.get("FULLRES", any(k.startswith("skip.") for k in sd)))
+    has_snr = any(k.startswith("snr_head.") for k in sd)
+    has_kappa = any(k.startswith("kappa_head.") for k in sd)
+    k_range = tuple(ckpt.get("LOG10_KAPPA_RANGE", (-1.0, 3.5)))
 
     d_model = int(ckpt.get("D_MODEL", 128))
     depth = int(ckpt.get("DEPTH", 4))
@@ -240,8 +298,14 @@ def _build_model_from_ckpt(ckpt):
             d_ff=d_ff,
             p_drop=p_drop,
             ds_stride=ds_stride,
+            fullres=fullres,
+            has_snr=has_snr,
+            has_kappa=has_kappa,
+            log10_kappa_range=k_range,
         )
     else:
+        if fullres or has_kappa:
+            raise ValueError("FULLRES / kappa checkpoint requires USE_FAST=True")
         model = PhaseTransformerRealisation(
             P=P,
             L=L,
@@ -252,7 +316,7 @@ def _build_model_from_ckpt(ckpt):
             p_drop=p_drop,
         )
 
-    return model, P, L, use_fast, ds_stride
+    return model, P, L, use_fast, ds_stride, fullres
 
 
 # ==========================================================
@@ -274,9 +338,11 @@ def load_phase_model(
 
     ckpt = torch.load(ckpt_path, map_location=map_location, weights_only=False)
 
-    model, P, L, use_fast, ds_stride = _build_model_from_ckpt(ckpt)
-    model.load_state_dict(ckpt["model_state_dict"], strict=True)
+    model, P, L, use_fast, ds_stride, fullres = _build_model_from_ckpt(ckpt)
+    model.load_state_dict(_remap_legacy_keys(ckpt["model_state_dict"]), strict=True)
     model.eval()
+    for p in model.parameters():  # frozen: inference only
+        p.requires_grad_(False)
 
     mu_x = ckpt["mu_x"].detach().float()
     std_x = ckpt["std_x"].detach().float()
@@ -289,7 +355,18 @@ def load_phase_model(
         L=L,
         use_fast=use_fast,
         ds_stride=ds_stride,
+        fullres=fullres,
+        phase_rel=bool(ckpt.get("PHASE_REL", False)),
+        has_kappa=bool(getattr(model, "has_kappa", False)),
     ).to(device)
+
+
+def unwrap_phase(phi: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """torch equivalent of np.unwrap along `dim` (steps reduced to (-pi, pi])."""
+    d = torch.diff(phi, dim=dim)
+    d = torch.remainder(d + math.pi, 2 * math.pi) - math.pi
+    first = phi.narrow(dim, 0, 1)
+    return torch.cat([first, first + torch.cumsum(d, dim=dim)], dim=dim)
 
 
 # ==========================================================
@@ -301,6 +378,7 @@ def predict_phase_and_snr(
     bundle: PhaseModelBundle,
     assume_standardized: bool = False,
     return_unit: bool = False,
+    return_kappa: bool = False,
 ):
     """
     Args:
@@ -341,12 +419,19 @@ def predict_phase_and_snr(
         x_flat = (x_flat - bundle.mu_x) / bundle.std_x
         x = x_flat.reshape(B, P, L)
 
-    y_phase, snr_log10_pred = bundle.model(x)
+    log10_kappa = None
+    if return_kappa:
+        y_phase, snr_log10_pred, log10_kappa = bundle.model(x, return_kappa=True)
+    else:
+        y_phase, snr_log10_pred = bundle.model(x)
 
     y_unit = _normalize_unit(y_phase)
     phi_pred = torch.atan2(y_unit[..., 1], y_unit[..., 0])
 
     snr_pred = torch.pow(10.0, snr_log10_pred)
+
+    if return_kappa:  # appended last so existing callers are unchanged
+        return (phi_pred, snr_pred, y_unit, log10_kappa) if return_unit else (phi_pred, snr_pred, log10_kappa)
 
     if return_unit:
         return phi_pred, snr_pred, y_unit
@@ -408,11 +493,13 @@ class PhaseProvider(nn.Module):
         *,
         device: str | torch.device = "cpu",
         base_len: int | None = None,
+        unwrap: bool = True,
     ):
         super().__init__()
 
         self.device = torch.device(device)
         self.bundle = load_phase_model(phase_ckpt_path, device=self.device)
+        self.unwrap = bool(unwrap)  # return unwrapped phi(t) (see module docstring)
 
         self.base_len = int(base_len) if base_len is not None else int(self.bundle.L)
 
@@ -421,6 +508,18 @@ class PhaseProvider(nn.Module):
 
         self.last_snr_pred = None
         self.last_snr_log10_pred = None
+        self.last_log10_kappa = None   # (B,) log10 kappa of the last call (kappa checkpoints only)
+        self.phase_rel = bool(self.bundle.phase_rel)
+
+    def _predict(self, x_unstd: torch.Tensor):
+        """phase + SNR; also records log10 kappa when the checkpoint has a kappa head."""
+        if self.bundle.has_kappa:
+            phi_BL, snr_B, lk = predict_phase_and_snr(x_unstd, self.bundle, assume_standardized=False,
+                                                      return_kappa=True)
+            self.last_log10_kappa = lk.detach()
+        else:
+            phi_BL, snr_B = predict_phase_and_snr(x_unstd, self.bundle, assume_standardized=False)
+        return phi_BL, snr_B
 
     def _as_2d_stats(self, t: torch.Tensor, D: int) -> torch.Tensor:
         t = torch.as_tensor(t, device=self.device, dtype=torch.float32)
@@ -471,11 +570,9 @@ class PhaseProvider(nn.Module):
                 x_unstd_flat = self._unstandardize_ea(x, D)
                 x_unstd = x_unstd_flat.view(B, P, self.base_len)
 
-                phi_BL, snr_B = predict_phase_and_snr(
-                    x_unstd,
-                    self.bundle,
-                    assume_standardized=False,
-                )
+                phi_BL, snr_B = self._predict(x_unstd)
+                if self.unwrap:
+                    phi_BL = unwrap_phase(phi_BL, dim=-1)
 
                 self.last_snr_pred = snr_B.detach()
                 self.last_snr_log10_pred = torch.log10(torch.clamp(snr_B, min=1e-8))
@@ -492,11 +589,9 @@ class PhaseProvider(nn.Module):
             x_unstd_L = self._unstandardize_ea(x, self.base_len)
             x_unstd = x_unstd_L.unsqueeze(1).expand(B, P, self.base_len)
 
-            phi_BL, snr_B = predict_phase_and_snr(
-                x_unstd,
-                self.bundle,
-                assume_standardized=False,
-            )
+            phi_BL, snr_B = self._predict(x_unstd)
+            if self.unwrap:
+                phi_BL = unwrap_phase(phi_BL, dim=-1)
 
             self.last_snr_pred = snr_B.detach()
             self.last_snr_log10_pred = torch.log10(torch.clamp(snr_B, min=1e-8))
@@ -516,11 +611,9 @@ class PhaseProvider(nn.Module):
             x_unstd_flat = self._unstandardize_ea(x_flat, P * L)
             x_unstd = x_unstd_flat.view(B, P, L)
 
-            phi_BL, snr_B = predict_phase_and_snr(
-                x_unstd,
-                self.bundle,
-                assume_standardized=False,
-            )
+            phi_BL, snr_B = self._predict(x_unstd)
+            if self.unwrap:
+                phi_BL = unwrap_phase(phi_BL, dim=-1)
 
             self.last_snr_pred = snr_B.detach()
             self.last_snr_log10_pred = torch.log10(torch.clamp(snr_B, min=1e-8))

@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+# generated datasets, checkpoints and run outputs (data/*.npz is covered by *.npz); trained models and
+# validation sets are on Zenodo
+/checkpoints/
+/runs/
+/inputs/
+/ptmcmc/
+/posteriors/
+/eval/
+*.npz
+*.pt

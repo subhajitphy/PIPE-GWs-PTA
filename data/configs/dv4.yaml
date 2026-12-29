@@ -1,0 +1,6 @@
+# 8-target posterior comparison with PTMCMC, q marginalised (Figs. 6-7, Sec. 7.4)
+phases: zero
+distances: fixed
+n: 400000
+seed: 7
+out: data/DV4.npz

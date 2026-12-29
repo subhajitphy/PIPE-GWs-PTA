@@ -1,0 +1,6 @@
+# 4-parameter DNF / CNF (Fig. 5, Table 4)
+phases: zero
+distances: fixed
+n: 50000
+seed: 11
+out: data/DV5.npz

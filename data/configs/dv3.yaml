@@ -1,0 +1,6 @@
+# 4-parameter DNF with sampled distances and random phases (Fig. 11)
+phases: free
+distances: sampled
+n: 50000
+seed: 11
+out: data/DV3.npz

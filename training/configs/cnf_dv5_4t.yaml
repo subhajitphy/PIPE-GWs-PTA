@@ -1,0 +1,13 @@
+# CNF, DV5 (fixed distances, zero phases), 4 targets -- Fig. 5 (bottom) and Table 4
+flow: cnf
+data: data/DV5.npz
+targets: [log10_n, e0, log10_M, log10_A]
+phase_targets: [log10_n, e0, log10_M]
+phase_ckpt: checkpoints/PV2.pt
+ctx_dim: 64
+snr: [20, 30]
+batch_size: 128
+lr: 2.0e-4
+patience: 15
+lr_patience: 4
+cnf: {hidden: 192, method: rk4, step_size: 0.1, atol: 1.0e-3, rtol: 1.0e-3}
